@@ -11,8 +11,11 @@ def determine_provider(model: str) -> str:
         return "openai"
     elif "qwen" in model or "Qwen" in model or "deepseek" in model:
         return "qwen"
+    elif "gemini" in model.lower() or "claude" in model.lower():
+        # Use qwen backend for Gemini/Claude (they use OpenAI-compatible API)
+        return "qwen"
     else:
-        raise ValueError("please use a gpt model as a feedback model")
+        raise ValueError(f"Unsupported model: {model}. Please use gpt-*, qwen, deepseek, gemini, or claude models.")
 
 
 provider_to_query_func = {

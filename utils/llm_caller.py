@@ -1,9 +1,45 @@
 import os
+import random
 from typing import List, Dict, Union, Optional, Any
 from openai import OpenAI
 import time
 import logging
 logger = logging.getLogger("ml-master")
+
+
+def get_retry_delay(attempt: int, base_delay: float = 3.0, max_delay: float = 60.0) -> float:
+    """
+    Calculate exponential backoff delay with jitter.
+    
+    Args:
+        attempt: Current attempt number (1-indexed)
+        base_delay: Base delay in seconds
+        max_delay: Maximum delay in seconds
+        
+    Returns:
+        Delay in seconds with random jitter
+    """
+    # Exponential backoff: base_delay * 2^(attempt-1)
+    delay = min(base_delay * (2 ** (attempt - 1)), max_delay)
+    # Add random jitter (±25%)
+    jitter = delay * 0.25 * (2 * random.random() - 1)
+    return delay + jitter
+
+
+def is_retryable_error(error: Exception) -> bool:
+    """
+    Check if an error is retryable (rate limits, temporary failures).
+    """
+    error_str = str(error).lower()
+    # Retryable errors: rate limits, server errors, timeouts
+    retryable_patterns = [
+        "rate limit", "rate_limit", "429",
+        "500", "502", "503", "504",
+        "timeout", "timed out",
+        "connection", "temporarily",
+        "overloaded", "capacity"
+    ]
+    return any(pattern in error_str for pattern in retryable_patterns)
 
 
 class LLM:
@@ -19,8 +55,8 @@ class LLM:
         temperature: float = 0.7,
         max_tokens: int = 16384,
         stop_tokens: Optional[Union[str, List[str]]] = None,
-        retry_time: int = 20,
-        delay_time: int = 3,
+        retry_time: int = 30,  # Increased from 20 for better resilience
+        delay_time: int = 5,   # Increased base delay for exponential backoff
     ):
         """
         Initialize the VLLM LLM class.
@@ -61,7 +97,7 @@ class LLM:
         Generate text
         
         Args:
-            messages: List of conversation messages
+            messages: List of conversation messages or a string prompt
             temperature: Overrides the default temperature parameter
             max_tokens: Overrides the default maximum number of tokens
             stop_tokens: Overrides the default stop sequences
@@ -78,6 +114,12 @@ class LLM:
         tokens = max_tokens if max_tokens is not None else self.max_tokens
         stops = stop_tokens if stop_tokens is not None else self.stop_tokens
         
+        # Convert string prompt to messages format if needed
+        if isinstance(messages, str):
+            messages = [{"role": "user", "content": messages}]
+        elif not isinstance(messages, list):
+            messages = [{"role": "user", "content": str(messages)}]
+        
         # create request parameters
         params = {
             "model": self.model_name,
@@ -85,18 +127,22 @@ class LLM:
             "temperature": temp,
             "max_tokens": tokens,
             "stream": stream,
-            "extra_body": {
-    "chat_template_kwargs": {"thinking": True},
-    "separate_reasoning": True
-},
             **kwargs
         }
+        
+        # Only add extra_body for DeepSeek models that support reasoning
+        if "deepseek" in self.model_name.lower():
+            params["extra_body"] = {
+                "chat_template_kwargs": {"thinking": True},
+                "separate_reasoning": True
+            }
         
         # add stop_tokens
         if stops is not None:
             params["stop"] = stops
             
         attempt = 0
+        last_error = None
         while attempt < self.retry_time:
             try:
                 if  "gpt-5" in self.model_name:
@@ -113,15 +159,35 @@ class LLM:
                     return response.choices[0].message
             except Exception as e:
                 attempt += 1
-                logger.warning(f"calling llm failed, retrying {attempt}/retry, error message: {e}")
+                last_error = e
+                
+                # Calculate delay with exponential backoff
+                delay = get_retry_delay(attempt, self.delay_time)
+                
+                # Check if error is retryable or 403 (permission) - for 403, retry more aggressively
+                error_str = str(e)
+                is_403 = "403" in error_str
+                is_retryable = is_retryable_error(e) or is_403
+                
+                if is_403:
+                    logger.warning(f"LLM call got 403 error (attempt {attempt}/{self.retry_time}), retrying in {delay:.1f}s: {e}")
+                else:
+                    logger.warning(f"LLM call failed (attempt {attempt}/{self.retry_time}), retrying in {delay:.1f}s: {e}")
+                
                 if attempt >= self.retry_time:
-                    logger.error("LLM call retry limit reached, throwing exception")
-                    raise e
-                time.sleep(self.delay_time)
+                    logger.error(f"LLM call retry limit reached after {attempt} attempts")
+                    raise last_error
+                    
+                # For non-retryable errors (like invalid request), fail faster
+                if not is_retryable and attempt >= 3:
+                    logger.error(f"Non-retryable error after {attempt} attempts, stopping retry")
+                    raise last_error
+                    
+                time.sleep(delay)
 
     def stream_generate(
         self, 
-        messages: List[Dict[str, str]],
+        messages: Union[str, List[Dict[str, str]]],
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         stop_tokens: Optional[Union[str, List[str]]] = None,
@@ -132,7 +198,7 @@ class LLM:
         Generate text
         
         Args:
-            messages: List of conversation messages
+            messages: List of conversation messages or a string prompt
             temperature: Overrides the default temperature parameter
             max_tokens: Overrides the default maximum number of tokens
             stop_tokens: Overrides the default stop sequences
@@ -149,6 +215,12 @@ class LLM:
         stops = stop_tokens if stop_tokens is not None else self.stop_tokens
         stream = True
         
+        # Convert string prompt to messages format if needed
+        if isinstance(messages, str):
+            messages = [{"role": "user", "content": messages}]
+        elif not isinstance(messages, list):
+            messages = [{"role": "user", "content": str(messages)}]
+        
         # create request parameters
         params = {
             "model": self.model_name,
@@ -156,17 +228,21 @@ class LLM:
             "temperature": temp,
             "max_tokens": tokens,
             "stream": stream,
-            "extra_body": {
-    "chat_template_kwargs": {"thinking": True},
-    "separate_reasoning": True
-},
             **kwargs
         }
+        
+        # Only add extra_body for DeepSeek models that support reasoning
+        if "deepseek" in self.model_name.lower():
+            params["extra_body"] = {
+                "chat_template_kwargs": {"thinking": True},
+                "separate_reasoning": True
+            }
         
         # add stop_tokens
         if stops is not None:
             params["stop"] = stops
         attempt = 0
+        last_error = None
         while attempt < self.retry_time:
             try:
                 if  "gpt-5" in self.model_name:
@@ -193,11 +269,31 @@ class LLM:
                     return full_text
             except Exception as e:
                 attempt += 1
-                logger.warning(f"calling llm failed, retrying {attempt}/retry, error message: {e}")
+                last_error = e
+                
+                # Calculate delay with exponential backoff
+                delay = get_retry_delay(attempt, self.delay_time)
+                
+                # Check if error is retryable or 403 (permission)
+                error_str = str(e)
+                is_403 = "403" in error_str
+                is_retryable = is_retryable_error(e) or is_403
+                
+                if is_403:
+                    logger.warning(f"LLM stream call got 403 error (attempt {attempt}/{self.retry_time}), retrying in {delay:.1f}s: {e}")
+                else:
+                    logger.warning(f"LLM stream call failed (attempt {attempt}/{self.retry_time}), retrying in {delay:.1f}s: {e}")
+                
                 if attempt >= self.retry_time:
-                    logger.error("LLM call retry limit reached, throwing exception")
-                    raise e
-                time.sleep(self.delay_time)
+                    logger.error(f"LLM stream call retry limit reached after {attempt} attempts")
+                    raise last_error
+                    
+                # For non-retryable errors (like invalid request), fail faster
+                if not is_retryable and attempt >= 3:
+                    logger.error(f"Non-retryable error after {attempt} attempts, stopping retry")
+                    raise last_error
+                    
+                time.sleep(delay)
                 
     
     def complete(

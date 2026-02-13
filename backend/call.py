@@ -22,8 +22,16 @@ def r1_query(
     logger.info("---Querying model---", extra={"verbose": True})
     if type(prompt) == str:
         logger.info(f"prompt: {prompt}", extra={"verbose": True})
+    elif isinstance(prompt, list) and len(prompt) > 0:
+        try:
+            if len(prompt) >= 2:
+                logger.info(f"prompt: {prompt[0]['content']}\n{prompt[1]['content']}", extra={"verbose": True})
+            else:
+                logger.info(f"prompt: {prompt[0]['content']}", extra={"verbose": True})
+        except (KeyError, TypeError, IndexError):
+            logger.info(f"prompt: {prompt}", extra={"verbose": True})
     else:
-        logger.info(f"prompt: {prompt[0]['content']}\n{prompt[1]['content']}", extra={"verbose": True})
+        logger.info(f"prompt: {prompt}", extra={"verbose": True})
     model_kwargs = model_kwargs | {
         "temperature": temperature,
         "max_tokens": max_tokens
@@ -67,8 +75,16 @@ def gpt_query(
     logger.info("---Querying model---", extra={"verbose": True})
     if type(prompt) == str:
         logger.info(f"prompt: {prompt}", extra={"verbose": True})
+    elif isinstance(prompt, list) and len(prompt) > 0:
+        try:
+            if len(prompt) >= 2:
+                logger.info(f"prompt: {prompt[0]['content']}\n{prompt[1]['content']}", extra={"verbose": True})
+            else:
+                logger.info(f"prompt: {prompt[0]['content']}", extra={"verbose": True})
+        except (KeyError, TypeError, IndexError):
+            logger.info(f"prompt: {prompt}", extra={"verbose": True})
     else:
-        logger.info(f"prompt: {prompt[0]['content']}\n{prompt[1]['content']}", extra={"verbose": True})
+        logger.info(f"prompt: {prompt}", extra={"verbose": True})
     model_kwargs = model_kwargs | {
         "temperature": temperature,
         "max_tokens": max_tokens
