@@ -20,6 +20,12 @@ copy_data: False
 
 exp_name: null # a random experiment name will be generated if not provided
 
+# Checkpoint/resume support
+# Set resume=true to continue from a previous run (requires exp_name to match)
+resume: false
+# Save checkpoint every N steps (0 = only save at end, 1 = save every step)
+checkpoint_interval: 1
+
 # settings for code execution
 exec:
   timeout: 32400

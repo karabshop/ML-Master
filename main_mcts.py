@@ -26,7 +26,7 @@ from rich.text import Text
 from rich.markdown import Markdown
 from rich.status import Status
 from rich.tree import Tree
-from utils.config_mcts import load_task_desc, prep_agent_workspace, save_run, load_cfg
+from utils.config_mcts import load_task_desc, prep_agent_workspace, save_run, load_cfg, load_checkpoint
 
 class VerboseFilter(logging.Filter):
     """
@@ -76,10 +76,12 @@ def journal_to_string_tree(journal: Journal) -> str:
             if node is best_node:
                 markers.append("best")
             marker_str = " & ".join(markers)
-            if marker_str and node.metric.value:
-                s = f"{indent}● {node.metric.value:.3f} ({marker_str}) (ID: {node.id})\n"
+            # Handle None metric values
+            metric_str = f"{node.metric.value:.3f}" if node.metric and node.metric.value is not None else "N/A"
+            if marker_str and node.metric and node.metric.value:
+                s = f"{indent}● {metric_str} ({marker_str}) (ID: {node.id})\n"
             else:
-                s = f"{indent}● {node.metric.value:.3f} (ID: {node.id})\n"
+                s = f"{indent}● {metric_str} (ID: {node.id})\n"
         tree_str += s
         for child in node.children:
             append_rec(child, level + 1)
@@ -144,7 +146,20 @@ def run():
 
     atexit.register(cleanup)
 
-    journal = Journal()
+    # Check for resume from checkpoint
+    journal = None
+    if cfg.resume:
+        logger.info("Resume mode enabled, looking for checkpoint...")
+        journal = load_checkpoint(cfg)
+        if journal is not None:
+            logger.info(f"Resuming from checkpoint with {len(journal)} existing nodes")
+        else:
+            logger.info("No valid checkpoint found, starting fresh")
+    
+    if journal is None:
+        journal = Journal()
+        logger.info("Starting new run with empty journal")
+    
     agent = Agent(
         task_desc=task_desc,
         cfg=cfg,
@@ -155,7 +170,14 @@ def run():
         cfg.workspace_dir, **OmegaConf.to_container(cfg.exec), cfg=cfg  # type: ignore
     )
 
-    global_step = len(journal)
+    # Calculate starting step (exclude virtual root node from count)
+    # When resuming, we want to continue from where we left off
+    initial_node_count = max(0, len(journal) - 1)  # -1 for virtual root
+    global_step = initial_node_count
+    
+    if cfg.resume and initial_node_count > 0:
+        logger.info(f"Resuming from step {initial_node_count}, target: {cfg.agent.steps}")
+    
     prog = Progress(
         TextColumn("[progress.description]{task.description}"),
         BarColumn(bar_width=20),
@@ -181,9 +203,31 @@ def run():
     max_workers = cfg.agent.search.parallel_search_num
     total_steps = cfg.agent.steps
     
+    # For resumed runs, we need to figure out where to continue from
+    # We'll start by exploring from leaf nodes of the existing tree
+    def get_starting_nodes():
+        """Get nodes to start/resume exploration from."""
+        if cfg.resume and initial_node_count > 0:
+            # Find expandable leaf nodes from existing tree
+            leaf_nodes = [n for n in journal.nodes 
+                         if n.is_leaf and not agent.is_virtual_node(n) and not n.is_buggy]
+            if leaf_nodes:
+                # Prioritize nodes with better metrics
+                leaf_nodes.sort(key=lambda n: n.metric.value if n.metric and n.metric.value else float('-inf'), reverse=True)
+                logger.info(f"Found {len(leaf_nodes)} leaf nodes to continue from")
+                return leaf_nodes[:max_workers]
+        return [None] * min(max_workers, total_steps - initial_node_count)
+    
+    starting_nodes = get_starting_nodes()
+    
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(step_task) for _ in range(min(max_workers, total_steps))}
-        completed = 0
+        # Submit initial tasks - either from starting nodes or fresh
+        futures = set()
+        for node in starting_nodes:
+            if initial_node_count + len(futures) < total_steps:
+                futures.add(executor.submit(step_task, node))
+        
+        completed = initial_node_count
         lock = threading.Lock()
         while completed <= total_steps:
             

@@ -119,6 +119,10 @@ class Config(Hashable):
     agent: AgentConfig
     start_cpu_id: str
     cpu_number: str
+    
+    # Checkpoint/resume support
+    resume: bool  # Whether to resume from a previous checkpoint
+    checkpoint_interval: int  # Save checkpoint every N steps (0 = only at end)
 
 
 def _get_next_logindex(dir: Path) -> int:
@@ -223,12 +227,16 @@ def prep_agent_workspace(cfg: Config):
 
 
 def save_run(cfg: Config, journal: Journal):
+    """Save run state including checkpoint for resumption."""
     cfg.log_dir.mkdir(parents=True, exist_ok=True)
 
-    # filtered_journal = filter_journal(journal)
-    # save journal
-    # serialize.dump_json(journal, cfg.log_dir / "journal.json")
-    # serialize.dump_json(filtered_journal, cfg.log_dir / "filtered_journal.json")
+    # Save journal checkpoint for resume capability
+    try:
+        serialize.dump_json(journal, cfg.log_dir / "checkpoint.json")
+        logger.info(f"Checkpoint saved with {len(journal)} nodes")
+    except Exception as e:
+        logger.warning(f"Failed to save checkpoint: {e}")
+    
     # save config
     OmegaConf.save(config=cfg, f=cfg.log_dir / "config_mcts.yaml")
     
@@ -237,15 +245,75 @@ def save_run(cfg: Config, journal: Journal):
     if best_node is not None:
         with open(cfg.log_dir / "best_solution.py", "w") as f:
             f.write(best_node.code)
-    # # concatenate logs
-    # with open(cfg.log_dir / "full_log.txt", "w") as f:
-    #     f.write(
-    #         concat_logs(
-    #             cfg.log_dir / "ml-master.log",
-    #             cfg.workspace_dir / "best_solution" / "node_id.txt",
-    #             cfg.log_dir / "filtered_journal.json",
-    #         )
-    #     )
+
+
+def load_checkpoint(cfg: Config) -> Journal | None:
+    """Load journal checkpoint if it exists.
+    
+    Returns:
+        Journal object if checkpoint exists and is valid, None otherwise.
+    """
+    checkpoint_path = cfg.log_dir / "checkpoint.json"
+    
+    if not checkpoint_path.exists():
+        logger.info("No checkpoint found, starting fresh run")
+        return None
+    
+    try:
+        journal = serialize.load_json(checkpoint_path, Journal)
+        num_nodes = len(journal)
+        best_node = journal.get_best_node()
+        best_metric = best_node.metric.value if best_node and best_node.metric else "N/A"
+        
+        logger.info(f"Loaded checkpoint: {num_nodes} nodes, best metric: {best_metric}")
+        return journal
+    except Exception as e:
+        logger.warning(f"Failed to load checkpoint: {e}")
+        logger.info("Starting fresh run")
+        return None
+
+
+def get_resumable_runs(log_dir: Path) -> list[dict]:
+    """List all runs that have checkpoints available for resumption.
+    
+    Returns:
+        List of dicts with run info: {name, path, nodes, best_metric, timestamp}
+    """
+    log_dir = Path(log_dir).resolve()
+    runs = []
+    
+    if not log_dir.exists():
+        return runs
+    
+    for run_dir in log_dir.iterdir():
+        if not run_dir.is_dir():
+            continue
+        
+        checkpoint_path = run_dir / "checkpoint.json"
+        if not checkpoint_path.exists():
+            continue
+        
+        try:
+            # Quick peek at checkpoint without full deserialization
+            import json
+            with open(checkpoint_path) as f:
+                data = json.load(f)
+            
+            num_nodes = len(data.get("nodes", []))
+            timestamp = checkpoint_path.stat().st_mtime
+            
+            runs.append({
+                "name": run_dir.name,
+                "path": run_dir,
+                "nodes": num_nodes,
+                "timestamp": timestamp
+            })
+        except Exception:
+            continue
+    
+    # Sort by timestamp (most recent first)
+    runs.sort(key=lambda x: x["timestamp"], reverse=True)
+    return runs
 
 
 def concat_logs(chrono_log: Path, best_node: Path, journal: Path):

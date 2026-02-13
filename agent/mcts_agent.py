@@ -87,15 +87,45 @@ class MCTSAgent:
         self.current_step = 0
         self.current_node: MCTSNode | None = None
         self.all_root = True
-        self.virtual_root = MCTSNode(parent=None, plan="virtual plan", code="# virtual code", metric=WorstMetricValue(), stage="root")
         self.current_node_list = []
-        self.journal.append(self.virtual_root)
         self.best_metric: float = None
         self.best_node: MCTSNode = None
         self.search_start_time = None
         self.journal_lock = threading.Lock()
         self.save_node_lock = threading.Lock()
         self.start_time = time.time()
+        
+        # Handle resume: check if journal already has nodes (from checkpoint)
+        if len(journal) > 0:
+            # Resuming from checkpoint - find the virtual root
+            self.virtual_root = self._find_virtual_root()
+            if self.virtual_root is None:
+                logger.warning("Could not find virtual root in checkpoint, creating new one")
+                self.virtual_root = MCTSNode(parent=None, plan="virtual plan", code="# virtual code", metric=WorstMetricValue(), stage="root")
+                self.journal.append(self.virtual_root)
+            else:
+                logger.info(f"Resumed with virtual root, {len(journal)} nodes loaded")
+                # Restore best node tracking
+                self._restore_best_node()
+        else:
+            # Fresh start - create new virtual root
+            self.virtual_root = MCTSNode(parent=None, plan="virtual plan", code="# virtual code", metric=WorstMetricValue(), stage="root")
+            self.journal.append(self.virtual_root)
+    
+    def _find_virtual_root(self) -> MCTSNode | None:
+        """Find the virtual root node in a loaded journal."""
+        for node in self.journal.nodes:
+            if node.parent is None and hasattr(node, 'stage') and node.stage == "root":
+                return node
+        return None
+    
+    def _restore_best_node(self):
+        """Restore best node tracking from loaded journal."""
+        best = self.journal.get_best_node()
+        if best is not None and best.metric is not None and best.metric.value is not None:
+            self.best_node = best
+            self.best_metric = best.metric.value
+            logger.info(f"Restored best node: {best.id} with metric {self.best_metric}")
         
     @property
     def _prompt_environment(self):
@@ -807,6 +837,10 @@ The memory of previous solutions used to improve performance is provided below:
             
     def is_root(self, node: MCTSNode):
         return node.id is self.virtual_root.id
+    
+    def is_virtual_node(self, node: MCTSNode):
+        """Check if a node is the virtual root node."""
+        return node.id == self.virtual_root.id
     
     def check_metric_valid(self, node: MCTSNode, upper_bound=50):
         '''If the metric values between nodes differ by an upper bound multiple, it is highly likely that there is an invalid metric'''
