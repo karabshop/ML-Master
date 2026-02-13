@@ -1,6 +1,15 @@
 cache
 test
 eval/grade/*/private/test.csv
+
+# MLE-Bench data (large datasets)
+mlebench_data/
+
+# Virtual environment
+.venv/
+
+# Grading server output
+grading_server.out
 logs/
 workspace/
 workspaces/
